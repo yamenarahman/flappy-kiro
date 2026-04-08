@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flappy Kiro — PBT Test Suite</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #1a1a2e;
+      color: #eee;
+      font-family: monospace;
+      padding: 24px;
+    }
+    h1 { font-size: 22px; margin-bottom: 16px; color: #87CEEB; }
+    #summary {
+      font-size: 16px;
+      margin-bottom: 20px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      background: #111;
+      border: 2px solid #444;
+    }
+    #summary.all-pass { border-color: #4caf50; color: #4caf50; }
+    #summary.has-fail  { border-color: #f44336; color: #f44336; }
+    .result {
+      margin-bottom: 8px;
+      padding: 8px 12px;
+      border-radius: 4px;
+      font-size: 14px;
+    }
+    .pass { background: #1b3a1f; border-left: 4px solid #4caf50; color: #a5d6a7; }
+    .fail { background: #3a1b1b; border-left: 4px solid #f44336; color: #ef9a9a; }
+    .error-detail { margin-top: 4px; font-size: 12px; color: #ff8a80; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Flappy Kiro — Property-Based Test Suite</h1>
+  <div id="summary">Running tests…</div>
+  <div id="results"></div>
+
+  <script type="module">
+    import * as fc from 'https://esm.sh/fast-check@3.22.0';
+
+    // ── Game Constants ──────────────────────────────────────────────────────────
+    const CANVAS_W         = 400;
+    const CANVAS_H         = 600;
+    const GRAVITY          = 0.4;
+    const FLAP_IMPULSE     = -7;
+    const PIPE_SPEED       = 2;
+    const PIPE_INTERVAL    = 200;
+    const PIPE_WIDTH       = 60;
+    const REGULAR_GAP      = 230;
+    const FIRE_GAP         = 190;
+    const FIRE_PIPE_CHANCE = 0.33;
+    const BOOST_DURATION   = 5000;
+    const BOOST_THRESHOLD  = 5;
+    const CLOUD_SPEED      = 0.5;
+    const PIPE_MIN_HEIGHT  = 50;
+
+    // ── Pure Logic Stubs ────────────────────────────────────────────────────────
+
+    // P1: Score bar display
+    function scoreBarText(score, highScore) {
+      return 'Score: ' + score + ' | High: ' + highScore;
+    }
+
+    // P2: Gravity state gating
+    function applyGravity(vy, mode) {
+      if (mode === 'playing') return vy + GRAVITY;
+      return vy;
+    }
+
+    // P3: Pipe scroll + freeze
+    function scrollPipe(pipe, mode) {
+      if (mode === 'playing') {
+        return Object.assign({}, pipe, { x: pipe.x - PIPE_SPEED });
+      }
+      return Object.assign({}, pipe);
+    }
+
+    // P4: Pipe gap safe range
+    function spawnPipe() {
+      const isFirePipe = Math.random() < FIRE_PIPE_CHANCE;
+      const gapSize    = isFirePipe ? FIRE_GAP : REGULAR_GAP;
+      const minGapY    = gapSize / 2 + PIPE_MIN_HEIGHT;
+      const maxGapY    = CANVAS_H - gapSize / 2 - PIPE_MIN_HEIGHT;
+      const gapY       = minGapY + Math.random() * (maxGapY - minGapY);
+      return {
+        x:       CANVAS_W,
+        gapY:    gapY,
+        gapSize: gapSize,
+        type:    isFirePipe ? 'fire' : 'regular',
+        passed:  false,
+      };
+    }
+
+    // P5: Off-screen pipe removal
+    function filterPipes(pipes) {
+      return pipes.filter(function (p) { return p.x + PIPE_WIDTH >= 0; });
+    }
+
+    // P6: Collision detection (AABB)
+    function overlaps(a, b) {
+      return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+    }
+
+    // P7: Game reset
+    function resetState(state) {
+      return Object.assign({}, state, {
+        mode:             'idle',
+        score:            0,
+        consecutivePipes: 0,
+        boostActive:      false,
+        boostAvailable:   false,
+        pipes:            [],
+      });
+    }
+
+    // P8 & P9: Score application
+    function applyScore(score, pipeType, boostActive) {
+      if (boostActive) {
+        if (pipeType === 'fire') return score * 3;
+        return score + 2;
+      } else {
+        if (pipeType === 'fire') return score * 2;
+        return score + 1;
+      }
+    }
+
+    // P10: High score persistence (in-memory mock localStorage)
+    function makeStorage() {
+      const store = {};
+      return {
+        setItem: function (k, v) { store[k] = String(v); },
+        getItem: function (k) { return store[k] !== undefined ? store[k] : null; },
+        clear:   function ()  { Object.keys(store).forEach(function (k) { delete store[k]; }); },
+      };
+    }
+
+    function saveHighScore(score, storage) {
+      storage.setItem('flappyKiroHighScore', String(score));
+    }
+
+    function loadHighScore(storage) {
+      return parseInt(storage.getItem('flappyKiroHighScore')) || 0;
+    }
+
+    // P11: Player rotation
+    function computeRotation(vy) {
+      if (vy < 0) return Math.max(-0.4, vy * 0.05);
+      return Math.min(Math.PI / 2, vy * 0.05);
+    }
+
+    // P12: Cloud parallax
+    function updateCloud(cloud, mode) {
+      if (mode !== 'playing') return Object.assign({}, cloud);
+      let newX = cloud.x - CLOUD_SPEED;
+      if (newX + cloud.w < 0) {
+        newX = CANVAS_W + Math.random() * 100;
+      }
+      return Object.assign({}, cloud, { x: newX });
+    }
+
+    // P13: Consecutive counter
+    function updateConsecutive(count) {
+      const next = count + 1;
+      return { count: next, boostAvailable: next >= BOOST_THRESHOLD };
+    }
+
+    // P14: Boost timer
+    function updateBoostTimer(timer, dt) {
+      const remaining = timer - dt;
+      return { timer: Math.max(0, remaining), active: remaining > 0 };
+    }
+
+    // ── Test Runner ─────────────────────────────────────────────────────────────
+    const results = [];
+
+    function runTest(name, fn) {
+      try {
+        fn();
+        results.push({ name: name, pass: true });
+      } catch (e) {
+        results.push({ name: name, pass: false, error: e.message || String(e) });
+      }
+    }
+
+    // ── Property Tests ──────────────────────────────────────────────────────────
+
+    // Feature: flappy-kiro, Property 1: Score bar reflects current values
+    runTest('P1: Score bar display', function () {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 0, max: 1e6 }),
+          fc.integer({ min: 0, max: 1e6 }),
+          function (score, highScore) {
+            const text = scoreBarText(score, highScore);
+            return text === 'Score: ' + score + ' | High: ' + highScore;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 2: Gravity applies only in playing state
+    runTest('P2: Gravity state gating', function () {
+      fc.assert(
+        fc.property(
+          fc.float({ min: -20, max: 20, noNaN: true }),
+          fc.constantFrom('idle', 'playing', 'gameover'),
+          function (vy, mode) {
+            const result = applyGravity(vy, mode);
+            if (mode === 'playing') {
+              return Math.abs(result - (vy + GRAVITY)) < 1e-9;
+            }
+            return Math.abs(result - vy) < 1e-9;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 3: Pipe scroll + freeze
+    runTest('P3: Pipe scroll + freeze', function () {
+      fc.assert(
+        fc.property(
+          fc.float({ min: -100, max: 500, noNaN: true }),
+          fc.constantFrom('playing', 'gameover'),
+          function (x, mode) {
+            const pipe = { x: x, gapY: 300, gapSize: 150, type: 'regular' };
+            const after = scrollPipe(pipe, mode);
+            if (mode === 'playing') {
+              return Math.abs(after.x - (x - PIPE_SPEED)) < 1e-9;
+            }
+            return Math.abs(after.x - x) < 1e-9;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 4: Pipe gap safe range
+    runTest('P4: Pipe gap safe range', function () {
+      fc.assert(
+        fc.property(
+          fc.constant(null),
+          function () {
+            const pipe = spawnPipe();
+            const minGapY = pipe.gapSize / 2 + PIPE_MIN_HEIGHT;
+            const maxGapY = CANVAS_H - pipe.gapSize / 2 - PIPE_MIN_HEIGHT;
+            return pipe.gapY >= minGapY && pipe.gapY <= maxGapY;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 5: Off-screen pipe removal
+    runTest('P5: Off-screen pipe removal', function () {
+      fc.assert(
+        fc.property(
+          fc.array(
+            fc.record({
+              x:       fc.integer({ min: -200, max: 500 }),
+              gapY:    fc.constant(300),
+              gapSize: fc.constant(150),
+              type:    fc.constant('regular'),
+            }),
+            { minLength: 0, maxLength: 10 }
+          ),
+          function (pipes) {
+            const filtered = filterPipes(pipes);
+            return filtered.every(function (p) { return p.x + PIPE_WIDTH >= 0; });
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 6: Collision detection completeness
+    runTest('P6: Collision detection (AABB)', function () {
+      fc.assert(
+        fc.property(
+          fc.record({
+            left:   fc.integer({ min: 0, max: 300 }),
+            top:    fc.integer({ min: 0, max: 500 }),
+            right:  fc.integer({ min: 10, max: 400 }),
+            bottom: fc.integer({ min: 10, max: 600 }),
+          }),
+          fc.record({
+            left:   fc.integer({ min: 0, max: 300 }),
+            top:    fc.integer({ min: 0, max: 500 }),
+            right:  fc.integer({ min: 10, max: 400 }),
+            bottom: fc.integer({ min: 10, max: 600 }),
+          }),
+          function (a, b) {
+            // Ensure valid boxes (left < right, top < bottom)
+            if (a.left >= a.right || a.top >= a.bottom) return true;
+            if (b.left >= b.right || b.top >= b.bottom) return true;
+
+            const result = overlaps(a, b);
+            const expected = !(a.right <= b.left || a.left >= b.right ||
+                                a.bottom <= b.top || a.top >= b.bottom);
+            return result === expected;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 7: Game reset restores initial state
+    runTest('P7: Game reset restores initial state', function () {
+      fc.assert(
+        fc.property(
+          fc.record({
+            mode:             fc.constantFrom('playing', 'gameover', 'idle'),
+            score:            fc.integer({ min: 0, max: 9999 }),
+            consecutivePipes: fc.integer({ min: 0, max: 50 }),
+            boostActive:      fc.boolean(),
+            boostAvailable:   fc.boolean(),
+            pipes:            fc.array(fc.constant({ x: 100, gapY: 300, gapSize: 150 }), { maxLength: 5 }),
+            highScore:        fc.integer({ min: 0, max: 9999 }),
+          }),
+          function (state) {
+            const reset = resetState(state);
+            return (
+              reset.mode             === 'idle'  &&
+              reset.score            === 0       &&
+              reset.consecutivePipes === 0       &&
+              reset.boostActive      === false   &&
+              reset.boostAvailable   === false   &&
+              Array.isArray(reset.pipes) && reset.pipes.length === 0
+            );
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 8: Regular pipe scoring increment
+    runTest('P8: Regular pipe scoring (no boost, regular → S+1)', function () {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 0, max: 9999 }),
+          function (score) {
+            return applyScore(score, 'regular', false) === score + 1;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 9: Score multiplier stacking
+    runTest('P9: Score multiplier stacking (all 4 combinations)', function () {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 0, max: 9999 }),
+          function (score) {
+            const noBoostRegular = applyScore(score, 'regular', false) === score + 1;
+            const noBoostFire    = applyScore(score, 'fire',    false) === score * 2;
+            const boostRegular   = applyScore(score, 'regular', true)  === score + 2;
+            const boostFire      = applyScore(score, 'fire',    true)  === score * 3;
+            return noBoostRegular && noBoostFire && boostRegular && boostFire;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 10: High score persistence round-trip
+    runTest('P10: High score persistence round-trip', function () {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 0, max: 1e6 }),
+          function (h) {
+            const storage = makeStorage();
+            saveHighScore(h, storage);
+            return loadHighScore(storage) === h;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 11: Player rotation tracks velocity
+    runTest('P11: Player rotation tracks velocity', function () {
+      fc.assert(
+        fc.property(
+          fc.float({ min: -50, max: 50, noNaN: true }),
+          function (vy) {
+            const rot = computeRotation(vy);
+            if (vy < 0) {
+              // Negative vy → negative rotation (nose-up)
+              return rot <= 0;
+            }
+            // Positive vy → non-negative rotation (nose-down)
+            return rot >= 0;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 11 (monotonicity): rotation is monotone for vy > 0
+    runTest('P11b: Player rotation monotone for positive vy', function () {
+      fc.assert(
+        fc.property(
+          fc.float({ min: Math.fround(0.01), max: Math.fround(50), noNaN: true }),
+          fc.float({ min: Math.fround(0.01), max: Math.fround(50), noNaN: true }),
+          function (vy1, vy2) {
+            if (vy1 >= vy2) return true; // only test vy1 < vy2
+            return computeRotation(vy1) <= computeRotation(vy2);
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 12: Cloud parallax speed
+    runTest('P12: Cloud parallax speed and wrap', function () {
+      fc.assert(
+        fc.property(
+          fc.record({
+            x: fc.integer({ min: 10, max: 400 }),
+            y: fc.integer({ min: 0, max: 500 }),
+            w: fc.integer({ min: 60, max: 120 }),
+            h: fc.integer({ min: 30, max: 50 }),
+          }),
+          function (cloud) {
+            // Playing: x decreases by CLOUD_SPEED (unless wrap triggers)
+            const after = updateCloud(cloud, 'playing');
+            const wouldWrap = (cloud.x - CLOUD_SPEED) + cloud.w < 0;
+            if (wouldWrap) {
+              return after.x >= CANVAS_W;
+            }
+            return Math.abs(after.x - (cloud.x - CLOUD_SPEED)) < 1e-9;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 12 (non-playing): cloud does not move
+    runTest('P12b: Cloud does not move when not playing', function () {
+      fc.assert(
+        fc.property(
+          fc.record({
+            x: fc.integer({ min: 0, max: 400 }),
+            y: fc.integer({ min: 0, max: 500 }),
+            w: fc.integer({ min: 60, max: 120 }),
+            h: fc.integer({ min: 30, max: 50 }),
+          }),
+          fc.constantFrom('idle', 'gameover'),
+          function (cloud, mode) {
+            const after = updateCloud(cloud, mode);
+            return after.x === cloud.x;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 13: Consecutive pipe counter and boost unlock
+    runTest('P13: Consecutive counter increments and unlocks boost', function () {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 0, max: 20 }),
+          function (count) {
+            const result = updateConsecutive(count);
+            const expectedCount = count + 1;
+            const expectedBoost = expectedCount >= BOOST_THRESHOLD;
+            return result.count === expectedCount && result.boostAvailable === expectedBoost;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // Feature: flappy-kiro, Property 14: Boost timer deactivation
+    runTest('P14: Boost timer deactivation', function () {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 1, max: BOOST_DURATION }),
+          fc.integer({ min: 0, max: BOOST_DURATION + 1000 }),
+          function (timer, dt) {
+            const result = updateBoostTimer(timer, dt);
+            const remaining = timer - dt;
+            const expectedTimer  = Math.max(0, remaining);
+            const expectedActive = remaining > 0;
+            return result.timer === expectedTimer && result.active === expectedActive;
+          }
+        ),
+        { numRuns: 100 }
+      );
+    });
+
+    // ── Render Results ──────────────────────────────────────────────────────────
+    const container = document.getElementById('results');
+    const summary   = document.getElementById('summary');
+
+    let passed = 0;
+    let failed = 0;
+
+    results.forEach(function (r) {
+      const div = document.createElement('div');
+      div.className = 'result ' + (r.pass ? 'pass' : 'fail');
+      div.textContent = (r.pass ? '✓ ' : '✗ ') + r.name;
+      if (!r.pass && r.error) {
+        const detail = document.createElement('div');
+        detail.className = 'error-detail';
+        detail.textContent = r.error;
+        div.appendChild(detail);
+      }
+      container.appendChild(div);
+      if (r.pass) passed++; else failed++;
+    });
+
+    summary.textContent = passed + ' / ' + (passed + failed) + ' tests passed';
+    summary.className   = failed === 0 ? 'all-pass' : 'has-fail';
+  </script>
+</body>
+</html>

@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flappy Kiro</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #1a1a2e;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: monospace;
+    }
+    #gameCanvas {
+      display: block;
+      border: 3px solid #444;
+    }
+    #scoreBar {
+      width: 400px;
+      background: #111;
+      color: #fff;
+      text-align: center;
+      padding: 8px 0;
+      font-size: 18px;
+      letter-spacing: 1px;
+      border: 3px solid #444;
+      border-top: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="400" height="600"></canvas>
+  <div id="scoreBar">Score: 0 | High: 0</div>
+
+  <script>
+    // ── Game Constants ──────────────────────────────────────────────────────────
+    const CANVAS_W         = 400;
+    const CANVAS_H         = 600;
+    const GRAVITY          = 0.4;
+    const FLAP_IMPULSE     = -7;
+    const PIPE_SPEED       = 2;
+    const PIPE_INTERVAL    = 200;
+    const PIPE_WIDTH       = 60;
+    const REGULAR_GAP      = 230;
+    const FIRE_GAP         = 190;
+    const FIRE_PIPE_CHANCE = 0.33;
+    const BOOST_DURATION   = 5000;
+    const BOOST_THRESHOLD  = 5;
+    const CLOUD_SPEED      = 0.5;
+    const PIPE_MIN_HEIGHT  = 50;
+
+    // ── Mutable Game State ──────────────────────────────────────────────────────
+    const state = {
+      mode: 'idle',           // 'idle' | 'playing' | 'gameover'
+      score: 0,
+      highScore: 0,
+      consecutivePipes: 0,
+      boostAvailable: false,
+      boostActive: false,
+      boostTimer: 0,
+      pipes: [],
+      clouds: [],
+      lastPipeX: 0,
+      idleTime: 0,
+      player: {
+        x: 80,
+        y: CANVAS_H / 2,
+        vy: 0,
+        rotation: 0,
+        width: 40,
+        height: 40,
+      },
+    };
+
+    // ── Cloud Initialization ────────────────────────────────────────────────────
+    (function initClouds() {
+      const cloudDefs = [
+        { x: 60,  y: 80  },
+        { x: 200, y: 160 },
+        { x: 330, y: 60  },
+        { x: 120, y: 300 },
+        { x: 280, y: 240 },
+      ];
+      for (let i = 0; i < cloudDefs.length; i++) {
+        state.clouds.push({
+          x: cloudDefs[i].x,
+          y: cloudDefs[i].y,
+          w: 60 + Math.random() * 60,   // 60–120px
+          h: 30 + Math.random() * 20,   // 30–50px
+        });
+      }
+    })();
+
+    // ── Audio ───────────────────────────────────────────────────────────────────
+    const jumpSound     = new Audio('assets/jump.wav');
+    const gameOverSound = new Audio('assets/game_over.wav');
+
+    function playSound(audio) {
+      try {
+        const clone = audio.cloneNode();
+        clone.play().catch(() => {});
+      } catch (e) {}
+    }
+
+    // ── Asset Loading ───────────────────────────────────────────────────────────
+    const ghostyImg = new Image();
+    ghostyImg.src = 'assets/ghosty.png';
+
+    ghostyImg.onload = function () {
+      state.highScore = loadHighScore();
+      requestAnimationFrame(gameLoop);
+    };
+
+    // ── Player Physics ──────────────────────────────────────────────────────────
+    function flap() {
+      state.player.vy = FLAP_IMPULSE;
+      playSound(jumpSound);
+    }
+
+    function updatePlayer() {
+      const p = state.player;
+
+      if (state.mode === 'idle') {
+        // Gentle sinusoidal hover animation
+        state.idleTime++;
+        p.y = CANVAS_H / 2 + Math.sin(state.idleTime * 0.05) * 10;
+        p.rotation = 0;
+        return;
+      }
+
+      if (state.mode === 'playing') {
+        p.vy += GRAVITY;
+        p.y  += p.vy;
+
+        // Clamp to canvas bounds
+        if (p.y < 0) {
+          p.y  = 0;
+          p.vy = 0;
+        }
+        if (p.y >= CANVAS_H) {
+          p.y = CANVAS_H;
+          triggerGameOver();
+        }
+      }
+
+      // Update rotation: negative (nose-up) right after flap, positive proportional while falling
+      if (p.vy < 0) {
+        p.rotation = Math.max(-0.4, p.vy * 0.05);
+      } else {
+        p.rotation = Math.min(Math.PI / 2, p.vy * 0.05);
+      }
+    }
+
+    // ── Game State Transitions ──────────────────────────────────────────────────
+    function triggerGameOver() {
+      if (state.mode === 'gameover') return;
+      state.mode = 'gameover';
+      playSound(gameOverSound);
+      if (state.score > state.highScore) {
+        state.highScore = state.score;
+        saveHighScore(state.highScore);
+      }
+    }
+
+    function resetGame() {
+      state.mode             = 'idle';
+      state.score            = 0;
+      state.consecutivePipes = 0;
+      state.boostAvailable   = false;
+      state.boostActive      = false;
+      state.boostTimer       = 0;
+      state.pipes            = [];
+      state.lastPipeX        = 0;
+      state.player.y         = CANVAS_H / 2;
+      state.player.vy        = 0;
+      state.player.rotation  = 0;
+    }
+
+    // ── High Score Persistence (stubs used by triggerGameOver / resetGame) ──────
+    function saveHighScore(score) {
+      try { localStorage.setItem('flappyKiroHighScore', String(score)); } catch (e) {}
+    }
+
+    function loadHighScore() {
+      try { return parseInt(localStorage.getItem('flappyKiroHighScore')) || 0; } catch (e) { return 0; }
+    }
+
+    // ── Input Handling ──────────────────────────────────────────────────────────
+    let lastTapTime = 0;
+
+    function handleFlap() {
+      if (state.mode === 'idle') {
+        state.mode = 'playing';
+        state.idleTime = 0;
+        flap();
+      } else if (state.mode === 'playing') {
+        flap();
+      } else if (state.mode === 'gameover') {
+        resetGame();
+      }
+    }
+
+    function handleBoost() {
+      if (state.mode === 'playing' && state.boostAvailable && !state.boostActive) {
+        activateBoost();
+      }
+    }
+
+    function activateBoost() {
+      state.boostActive    = true;
+      state.boostAvailable = false;
+      state.boostTimer     = BOOST_DURATION;
+    }
+
+    function updateBoost(dt) {
+      if (state.mode !== 'playing' || !state.boostActive) return;
+      state.boostTimer -= dt;
+      if (state.boostTimer <= 0) {
+        state.boostTimer = 0;
+        state.boostActive = false;
+      }
+    }
+
+    document.addEventListener('keydown', function (e) {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleFlap();
+      } else if (e.code === 'KeyB') {
+        handleBoost();
+      }
+    });
+
+    const canvas = document.getElementById('gameCanvas');
+
+    canvas.addEventListener('mousedown', function () {
+      handleFlap();
+    });
+
+    canvas.addEventListener('touchstart', function (e) {
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastTapTime < 300) {
+        // Double-tap → boost
+        handleBoost();
+      } else {
+        handleFlap();
+      }
+      lastTapTime = now;
+    }, { passive: false });
+
+    // ── Game Loop Stub ──────────────────────────────────────────────────────────
+    let lastTime = 0;
+
+    function gameLoop(timestamp) {
+      const dt = timestamp - lastTime;
+      lastTime = timestamp;
+
+      update(dt);
+      render();
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    // ── Player Rendering ────────────────────────────────────────────────────────
+    function drawPlayer(ctx) {
+      const p = state.player;
+      const hw = p.width / 2;
+      const hh = p.height / 2;
+
+      ctx.save();
+
+      // Translate to player center, apply rotation
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rotation);
+
+      // Boost glow effect (Req 9.5)
+      if (state.boostActive) {
+        ctx.shadowColor = '#00ffff';
+        ctx.shadowBlur  = 18;
+      }
+
+      // Draw sprite centered on origin
+      ctx.drawImage(ghostyImg, -hw, -hh, p.width, p.height);
+
+      ctx.restore();
+    }
+
+    // ── Pipe Rendering ──────────────────────────────────────────────────────────
+    function drawPipes(ctx) {
+      for (let i = 0; i < state.pipes.length; i++) {
+        const pipe = state.pipes[i];
+        const topBottom   = pipe.gapY - pipe.gapSize / 2;  // bottom edge of top pipe
+        const botTop      = pipe.gapY + pipe.gapSize / 2;  // top edge of bottom pipe
+
+        // ── Fill ──
+        ctx.fillStyle = state.boostActive ? '#4a2070' : '#4a7c59';
+
+        // Top pipe
+        ctx.fillRect(pipe.x, 0, PIPE_WIDTH, topBottom);
+        // Bottom pipe
+        ctx.fillRect(pipe.x, botTop, PIPE_WIDTH, CANVAS_H - botTop);
+
+        // ── Sketchy outline — two slightly offset strokes ──
+        ctx.strokeStyle = state.boostActive ? '#7a30b0' : '#2d5c3a';
+        ctx.lineWidth = 2;
+
+        // First pass (straight)
+        ctx.beginPath();
+        ctx.rect(pipe.x, 0, PIPE_WIDTH, topBottom);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.rect(pipe.x, botTop, PIPE_WIDTH, CANVAS_H - botTop);
+        ctx.stroke();
+
+        // Second pass (1px offset for rough feel)
+        ctx.strokeStyle = '#3a6b47';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.rect(pipe.x + 1, 1, PIPE_WIDTH - 2, topBottom - 1);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.rect(pipe.x + 1, botTop + 1, PIPE_WIDTH - 2, CANVAS_H - botTop - 1);
+        ctx.stroke();
+
+        // ── Fire pipe flame decoration ──
+        if (pipe.type === 'fire') {
+          const frame = pipe.fireFrame;
+
+          // Draw glowing fire along the inner gap edges
+          // Bottom edge of top pipe → flames point downward
+          // Top edge of bottom pipe → flames point upward
+          const edges = [
+            { y: topBottom, dir: 1 },   // top pipe bottom edge, flames go down
+            { y: botTop,    dir: -1 },  // bottom pipe top edge, flames go up
+          ];
+
+          for (let e = 0; e < edges.length; e++) {
+            const edgeY = edges[e].y;
+            const dir   = edges[e].dir;
+            const numTongues = 5;
+            const tongueW    = PIPE_WIDTH / numTongues;
+
+            for (let t = 0; t < numTongues; t++) {
+              const tx     = pipe.x + t * tongueW;
+              const phase  = (frame * 0.18 + t * 1.3);
+              const height = (18 + Math.sin(phase) * 8 + Math.cos(phase * 0.7 + t) * 6) * dir;
+              const wobble = Math.sin(phase * 1.4) * 4;
+
+              // Outer flame (orange/red)
+              const grad1 = ctx.createLinearGradient(tx + tongueW / 2, edgeY, tx + tongueW / 2, edgeY + height);
+              grad1.addColorStop(0, 'rgba(255, 80, 0, 0.95)');
+              grad1.addColorStop(0.5, 'rgba(255, 160, 0, 0.7)');
+              grad1.addColorStop(1, 'rgba(255, 220, 0, 0)');
+              ctx.fillStyle = grad1;
+              ctx.beginPath();
+              ctx.moveTo(tx, edgeY);
+              ctx.quadraticCurveTo(tx + tongueW * 0.25 + wobble, edgeY + height * 0.5, tx + tongueW * 0.5, edgeY + height);
+              ctx.quadraticCurveTo(tx + tongueW * 0.75 - wobble, edgeY + height * 0.5, tx + tongueW, edgeY);
+              ctx.closePath();
+              ctx.fill();
+
+              // Inner flame (bright yellow/white core)
+              const innerH = height * 0.55;
+              const grad2  = ctx.createLinearGradient(tx + tongueW / 2, edgeY, tx + tongueW / 2, edgeY + innerH);
+              grad2.addColorStop(0, 'rgba(255, 255, 180, 0.9)');
+              grad2.addColorStop(1, 'rgba(255, 200, 50, 0)');
+              ctx.fillStyle = grad2;
+              ctx.beginPath();
+              ctx.moveTo(tx + tongueW * 0.2, edgeY);
+              ctx.quadraticCurveTo(tx + tongueW * 0.5 + wobble * 0.5, edgeY + innerH, tx + tongueW * 0.8, edgeY);
+              ctx.closePath();
+              ctx.fill();
+            }
+
+            // Glow line along the edge
+            ctx.save();
+            ctx.shadowColor = '#ff6600';
+            ctx.shadowBlur  = 12;
+            ctx.strokeStyle = 'rgba(255, 140, 0, 0.8)';
+            ctx.lineWidth   = 2;
+            ctx.beginPath();
+            ctx.moveTo(pipe.x, edgeY);
+            ctx.lineTo(pipe.x + PIPE_WIDTH, edgeY);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // ── Pipe Management ─────────────────────────────────────────────────────────
+    function spawnPipe() {
+      const isFirePipe = Math.random() < FIRE_PIPE_CHANCE;
+      const gapSize    = isFirePipe ? FIRE_GAP : REGULAR_GAP;
+      const minGapY    = gapSize / 2 + PIPE_MIN_HEIGHT;
+      const maxGapY    = CANVAS_H - gapSize / 2 - PIPE_MIN_HEIGHT;
+      const gapY       = minGapY + Math.random() * (maxGapY - minGapY);
+
+      state.pipes.push({
+        x:         CANVAS_W,
+        gapY:      gapY,
+        gapSize:   gapSize,
+        type:      isFirePipe ? 'fire' : 'regular',
+        passed:    false,
+        fireFrame: 0,
+      });
+    }
+
+    function updatePipes() {
+      if (state.mode !== 'playing') return;
+
+      // Scroll all pipes left
+      for (let i = 0; i < state.pipes.length; i++) {
+        state.pipes[i].x -= PIPE_SPEED;
+        if (state.pipes[i].type === 'fire') {
+          state.pipes[i].fireFrame++;
+        }
+      }
+
+      // Remove off-screen pipes
+      state.pipes = state.pipes.filter(function (p) {
+        return p.x + PIPE_WIDTH >= 0;
+      });
+
+      // Spawn a new pipe when the rightmost pipe has scrolled far enough
+      const rightmost = state.pipes.length > 0
+        ? state.pipes[state.pipes.length - 1]
+        : null;
+
+      if (!rightmost || rightmost.x <= CANVAS_W - PIPE_INTERVAL) {
+        spawnPipe();
+      }
+    }
+
+    // ── Collision Detection ─────────────────────────────────────────────────────
+    function checkCollisions() {
+      if (state.mode !== 'playing') return;
+
+      const p = state.player;
+      const playerBox = {
+        left:   p.x - p.width  / 2,
+        right:  p.x + p.width  / 2,
+        top:    p.y - p.height / 2,
+        bottom: p.y + p.height / 2,
+      };
+
+      for (let i = 0; i < state.pipes.length; i++) {
+        const pipe = state.pipes[i];
+
+        // Top pipe bounding box: x=pipe.x, y=0, w=PIPE_WIDTH, h=pipe.gapY - pipe.gapSize/2
+        const topPipe = {
+          left:   pipe.x,
+          right:  pipe.x + PIPE_WIDTH,
+          top:    0,
+          bottom: pipe.gapY - pipe.gapSize / 2,
+        };
+
+        // Bottom pipe bounding box: x=pipe.x, y=pipe.gapY+pipe.gapSize/2, w=PIPE_WIDTH, h=remainder
+        const botPipe = {
+          left:   pipe.x,
+          right:  pipe.x + PIPE_WIDTH,
+          top:    pipe.gapY + pipe.gapSize / 2,
+          bottom: CANVAS_H,
+        };
+
+        // AABB overlap test
+        function overlaps(a, b) {
+          return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+        }
+
+        if (overlaps(playerBox, topPipe) || overlaps(playerBox, botPipe)) {
+          triggerGameOver();
+          return;
+        }
+      }
+    }
+
+    // ── Scoring ─────────────────────────────────────────────────────────────────
+    function checkScoring() {
+      if (state.mode !== 'playing') return;
+
+      for (let i = 0; i < state.pipes.length; i++) {
+        const pipe = state.pipes[i];
+
+        if (!pipe.passed && state.player.x > pipe.x + PIPE_WIDTH) {
+          pipe.passed = true;
+
+          if (state.boostActive) {
+            if (pipe.type === 'fire') {
+              // Boost + fire: 3x (capped, not 4x)
+              state.score = state.score * 3;
+            } else {
+              // Boost + regular: +2
+              state.score += 2;
+            }
+          } else {
+            if (pipe.type === 'fire') {
+              // No boost + fire: double score
+              state.score *= 2;
+            } else {
+              // No boost + regular: +1
+              state.score += 1;
+            }
+          }
+
+          state.consecutivePipes += 1;
+          if (state.consecutivePipes >= BOOST_THRESHOLD) {
+            state.boostAvailable = true;
+          }
+        }
+      }
+    }
+
+    // ── Background & Clouds ─────────────────────────────────────────────────────
+    function updateBackground() {
+      if (state.mode !== 'playing') return;
+      for (let i = 0; i < state.clouds.length; i++) {
+        const c = state.clouds[i];
+        c.x -= CLOUD_SPEED;
+        if (c.x + c.w < 0) {
+          c.x = CANVAS_W + Math.random() * 100;
+          c.y = 20 + Math.random() * (CANVAS_H - 80);
+        }
+      }
+    }
+
+    function drawBackground(ctx) {
+      if (state.boostActive) {
+        // Boost theme: deep purple/magenta sky
+        const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+        grad.addColorStop(0, '#1a0033');
+        grad.addColorStop(1, '#3d0066');
+        ctx.fillStyle = grad;
+      } else if (state.boostAvailable) {
+        // Boost ready: slightly charged teal sky
+        const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+        grad.addColorStop(0, '#003344');
+        grad.addColorStop(1, '#006655');
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = '#87CEEB';
+      }
+      ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+      // Boost active: animated speed lines
+      if (state.boostActive) {
+        ctx.save();
+        const t = state.boostTimer / BOOST_DURATION;
+        ctx.strokeStyle = 'rgba(180, 80, 255, 0.25)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i < 18; i++) {
+          const y = (i * 37 + (Date.now() * 0.3) % CANVAS_H) % CANVAS_H;
+          const len = 40 + Math.sin(i * 1.7) * 30;
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(len, y);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(CANVAS_W, y + 15);
+          ctx.lineTo(CANVAS_W - len * 0.6, y + 15);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawClouds(ctx) {
+      ctx.save();
+      for (let i = 0; i < state.clouds.length; i++) {
+        const c = state.clouds[i];
+        const cx = c.x + c.w / 2;
+        const cy = c.y + c.h / 2;
+        const rx = c.w / 2;
+        const ry = c.h / 2;
+
+        // Boost active: clouds become glowing energy wisps
+        if (state.boostActive) {
+          ctx.fillStyle = 'rgba(180, 80, 255, 0.18)';
+          ctx.shadowColor = '#cc44ff';
+          ctx.shadowBlur = 14;
+        } else {
+          ctx.fillStyle = 'rgba(255,255,255,0.88)';
+          ctx.shadowBlur = 0;
+        }
+
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(cx - rx * 0.45, cy + ry * 0.1, rx * 0.55, ry * 0.75, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(cx + rx * 0.45, cy + ry * 0.1, rx * 0.55, ry * 0.75, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(cx, cy - ry * 0.35, rx * 0.5, ry * 0.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function update(dt) {
+      updatePlayer();
+      updatePipes();
+      updateBackground();
+      checkCollisions();
+      checkScoring();
+      updateBoost(dt);
+    }
+
+    // ── HUD Score Bar ───────────────────────────────────────────────────────────
+    function updateScoreBar() {
+      const bar = document.getElementById('scoreBar');
+      bar.textContent = 'Score: ' + state.score + ' | High: ' + state.highScore;
+      bar.style.background = state.boostActive ? '#2a0044' : '';
+      bar.style.color = state.boostActive ? '#ff88ff' : '';
+      bar.style.borderColor = state.boostActive ? '#aa00ff' : '';
+    }
+
+    // ── Canvas HUD (boost indicators) ──────────────────────────────────────────
+    function drawHUD(ctx) {
+      // Boost active: full-canvas purple vignette + timer bar + pulsing text
+      if (state.boostActive) {
+        // Vignette
+        const vig = ctx.createRadialGradient(CANVAS_W/2, CANVAS_H/2, 80, CANVAS_W/2, CANVAS_H/2, CANVAS_W * 0.85);
+        vig.addColorStop(0, 'rgba(100,0,180,0)');
+        vig.addColorStop(1, 'rgba(100,0,180,0.55)');
+        ctx.fillStyle = vig;
+        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+        // Timer bar at top
+        const pct = state.boostTimer / BOOST_DURATION;
+        ctx.fillStyle = 'rgba(0,0,0,0.5)';
+        ctx.fillRect(10, 10, CANVAS_W - 20, 10);
+        const barGrad = ctx.createLinearGradient(10, 0, CANVAS_W - 20, 0);
+        barGrad.addColorStop(0, '#ff44ff');
+        barGrad.addColorStop(1, '#aa00ff');
+        ctx.fillStyle = barGrad;
+        ctx.fillRect(10, 10, (CANVAS_W - 20) * pct, 10);
+
+        // Pulsing "BOOST!" text
+        const pulse = 0.85 + Math.sin(Date.now() * 0.008) * 0.15;
+        ctx.save();
+        ctx.globalAlpha = pulse;
+        ctx.font = 'bold 22px monospace';
+        ctx.fillStyle = '#ff88ff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.shadowColor = '#cc00ff';
+        ctx.shadowBlur = 20;
+        ctx.fillText('⚡ BOOST ACTIVE ⚡', CANVAS_W / 2, 26);
+        ctx.restore();
+
+      } else if (state.boostAvailable) {
+        // Boost ready: pulsing banner at bottom
+        const pulse = 0.7 + Math.sin(Date.now() * 0.006) * 0.3;
+        ctx.save();
+        ctx.globalAlpha = pulse;
+
+        // Banner background
+        ctx.fillStyle = 'rgba(0, 220, 180, 0.25)';
+        ctx.fillRect(0, CANVAS_H - 44, CANVAS_W, 44);
+
+        // Border flash
+        ctx.strokeStyle = '#00ffcc';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1, CANVAS_H - 43, CANVAS_W - 2, 42);
+
+        ctx.font = 'bold 18px monospace';
+        ctx.fillStyle = '#00ffcc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.shadowColor = '#00ffcc';
+        ctx.shadowBlur = 14;
+        ctx.fillText('⚡ BOOST READY — Press B or double-tap ⚡', CANVAS_W / 2, CANVAS_H - 22);
+        ctx.restore();
+      }
+    }
+
+    // ── Overlays ────────────────────────────────────────────────────────────────
+    function drawOverlays(ctx) {
+      if (state.mode === 'idle') {
+        // Semi-transparent dark backdrop
+        ctx.save();
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.fillRect(60, 370, 280, 50);
+
+        ctx.font = 'bold 18px monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('Tap / Space to start', CANVAS_W / 2, 395);
+        ctx.restore();
+      } else if (state.mode === 'gameover') {
+        // Full semi-transparent overlay
+        ctx.save();
+        ctx.fillStyle = 'rgba(0,0,0,0.55)';
+        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+        // "Game Over" heading
+        ctx.font = 'bold 48px monospace';
+        ctx.fillStyle = '#ff4444';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('Game Over', CANVAS_W / 2, 230);
+
+        // Final score
+        ctx.font = 'bold 24px monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText('Score: ' + state.score, CANVAS_W / 2, 290);
+
+        // Restart instruction
+        ctx.font = '16px monospace';
+        ctx.fillStyle = '#cccccc';
+        ctx.fillText('Tap / Space to restart', CANVAS_W / 2, 340);
+        ctx.restore();
+      }
+    }
+
+    function render() {
+      const canvas = document.getElementById('gameCanvas');
+      const ctx = canvas.getContext('2d');
+
+      ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+
+      drawBackground(ctx);
+      drawClouds(ctx);
+      drawPipes(ctx);
+      drawPlayer(ctx);
+      drawHUD(ctx);
+      drawOverlays(ctx);
+      updateScoreBar();
+    }
+  </script>
+</body>
+</html>
